@@ -10,10 +10,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Extract ZIP if present
+      - name: Extract ZIP & fix package.json
         run: |
           Z=$(ls -t *.zip 2>/dev/null | head -n 1 || true)
           [ -n "$Z" ] && unzip -o "$Z" -x ".github/*" || true
+          python3 -c 'import json; d=json.load(open("package.json")); d.get("dependencies",{}).pop("@capacitor-community/text-to-speech",None); json.dump(d,open("package.json","w"),indent=2)'
 
       - name: Download Uthmani Font & Adhan MP3
         run: |
@@ -37,8 +38,102 @@ jobs:
           npx cap add android
           npx cap sync android
 
-      - name: Permissions, Icons & Adhan Sound
+      - name: Add Built-in Android TTS, Permissions, Icons & Adhan Sound
         run: |
+          mkdir -p android/app/src/main/java/com/nuhquran/app
+          cat << 'EOF' > android/app/src/main/java/com/nuhquran/app/TextToSpeechPlugin.java
+          package com.nuhquran.app;
+
+          import android.os.Bundle;
+          import android.speech.tts.TextToSpeech;
+          import android.speech.tts.UtteranceProgressListener;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+          import java.util.Locale;
+          import java.util.UUID;
+          import java.util.concurrent.ConcurrentHashMap;
+
+          @CapacitorPlugin(name = "TextToSpeech")
+          public class TextToSpeechPlugin extends Plugin {
+              private TextToSpeech tts;
+              private boolean ready = false;
+              private final ConcurrentHashMap<String, PluginCall> pending = new ConcurrentHashMap<>();
+
+              @Override
+              public void load() {
+                  tts = new TextToSpeech(getContext(), status -> {
+                      if (status == TextToSpeech.SUCCESS) {
+                          ready = true;
+                          tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                              @Override public void onStart(String id) {}
+                              @Override public void onDone(String id) {
+                                  PluginCall c = pending.remove(id);
+                                  if (c != null) c.resolve();
+                              }
+                              @Override public void onError(String id) {
+                                  PluginCall c = pending.remove(id);
+                                  if (c != null) c.resolve();
+                              }
+                          });
+                      }
+                  });
+              }
+
+              @PluginMethod
+              public void speak(PluginCall call) {
+                  String text = call.getString("text", "");
+                  String lang = call.getString("lang", "ar-SA");
+                  Float r = call.getFloat("rate", 1.0f);
+                  Float p = call.getFloat("pitch", 1.0f);
+                  if (!ready || tts == null || text == null || text.isEmpty()) {
+                      call.resolve();
+                      return;
+                  }
+                  tts.setLanguage(Locale.forLanguageTag(lang != null ? lang : "ar-SA"));
+                  tts.setSpeechRate(r != null ? r : 1.0f);
+                  tts.setPitch(p != null ? p : 1.0f);
+                  String id = UUID.randomUUID().toString();
+                  pending.put(id, call);
+                  if (tts.speak(text, TextToSpeech.QUEUE_FLUSH, new Bundle(), id) != TextToSpeech.SUCCESS) {
+                      pending.remove(id);
+                      call.resolve();
+                  }
+              }
+
+              @PluginMethod
+              public void stop(PluginCall call) {
+                  if (tts != null) tts.stop();
+                  for (PluginCall c : pending.values()) c.resolve();
+                  pending.clear();
+                  call.resolve();
+              }
+
+              @Override
+              protected void handleOnDestroy() {
+                  if (tts != null) {
+                      tts.stop();
+                      tts.shutdown();
+                  }
+                  super.handleOnDestroy();
+              }
+          }
+          EOF
+          cat << 'EOF' > android/app/src/main/java/com/nuhquran/app/MainActivity.java
+          package com.nuhquran.app;
+
+          import android.os.Bundle;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  registerPlugin(TextToSpeechPlugin.class);
+                  super.onCreate(savedInstanceState);
+              }
+          }
+          EOF
           python3 -c 'p="android/app/src/main/AndroidManifest.xml";s=open(p).read();ps=["RECORD_AUDIO","MODIFY_AUDIO_SETTINGS","POST_NOTIFICATIONS","SCHEDULE_EXACT_ALARM","USE_EXACT_ALARM","RECEIVE_BOOT_COMPLETED","WAKE_LOCK","VIBRATE","ACCESS_COARSE_LOCATION","ACCESS_FINE_LOCATION"];t="\n".join("<uses-permission android:name=\"android.permission."+x+"\" />" for x in ps if x not in s);q="<queries><intent><action android:name=\"android.speech.RecognitionService\" /></intent><intent><action android:name=\"android.intent.action.TTS_SERVICE\" /></intent></queries>";s=s.replace("<application",(t+"\n"+q if "RecognitionService" not in s else t)+"\n<application",1);open(p,"w").write(s)'
           mkdir -p android/app/src/main/res/raw android/app/src/main/res/drawable
           [ -s www/audio/adhan.mp3 ] && cp www/audio/adhan.mp3 android/app/src/main/res/raw/adhan.mp3 || true
