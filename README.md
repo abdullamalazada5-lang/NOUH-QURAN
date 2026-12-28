@@ -1,2 +1,0 @@
-# NOUH-QURAN
-QURAN
