@@ -32,7 +32,7 @@ jobs:
 
       - name: Install & Add Android
         run: |
-          npm install
+          npm install --legacy-peer-deps
           rm -rf android
           npx cap add android
           npx cap sync android
